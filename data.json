@@ -1,0 +1,71 @@
+{
+  "version": 1,
+  "book": {
+    "schema": "car-journal/2",
+    "cars": [
+      {
+        "id": "car1",
+        "name": "Honda City",
+        "year": 2024,
+        "plate": "",
+        "image": "",
+        "dueDate": "",
+        "dueKm": null,
+        "_sync": {
+          "rev": 1,
+          "at": "2026-12-29T10:37:00.000Z",
+          "by": "車主",
+          "creator": "車主"
+        }
+      }
+    ],
+    "records": [
+      {
+        "id": "rec-init-001",
+        "car": "car1",
+        "date": "2026-12-29",
+        "km": 147326,
+        "cents": 30000,
+        "shop": "春泥",
+        "note": "AMARON",
+        "items": [
+          "更換電池（12V 電瓶）"
+        ],
+        "extra": "",
+        "detailing": false,
+        "detailItems": [],
+        "detailExtra": "",
+        "_sync": {
+          "rev": 1,
+          "at": "2026-12-29T10:37:00.000Z",
+          "by": "車主",
+          "creator": "車主"
+        }
+      },
+      {
+        "id": "rec-init-002",
+        "car": "car1",
+        "date": "2026-12-02",
+        "km": 147326,
+        "cents": 4000,
+        "shop": "EcoShine",
+        "note": "",
+        "items": [],
+        "extra": "",
+        "detailing": true,
+        "detailItems": [
+          "一般洗車"
+        ],
+        "detailExtra": "",
+        "_sync": {
+          "rev": 1,
+          "at": "2026-12-02T04:00:00.000Z",
+          "by": "車主",
+          "creator": "車主"
+        }
+      }
+    ],
+    "active": "car1"
+  },
+  "trash": []
+}
