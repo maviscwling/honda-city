@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#ffffff" />
+  <title>小白進廠維修紀錄</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='10' fill='%23255ced'/%3E%3Cpath d='M9 21.5l2.2-6.2A3 3 0 0114 13.3h8a3 3 0 012.8 2l2.2 6.2M8 21.5h20a1.5 1.5 0 011.5 1.5v3a1 1 0 01-1 1h-2a1 1 0 01-1-1v-1H10.5v1a1 1 0 01-1 1h-2a1 1 0 01-1-1v-3A1.5 1.5 0 018 21.5z' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='12.5' cy='21.5' r='1.1' fill='white'/%3E%3Ccircle cx='23.5' cy='21.5' r='1.1' fill='white'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="css/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a href="#records" class="brand" id="brand-link" aria-label="小白進廠維修紀錄首頁">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 15l1.6-4.5A2.5 2.5 0 0 1 9 8.8h6a2.5 2.5 0 0 1 2.4 1.7L19 15" />
+            <rect x="3.5" y="15" width="17" height="4.2" rx="1.6" />
+            <path d="M6.5 19.2v1.3M17.5 19.2v1.3" />
+            <circle cx="7.5" cy="17.1" r="0.8" fill="currentColor" stroke="none" />
+            <circle cx="16.5" cy="17.1" r="0.8" fill="currentColor" stroke="none" />
+          </svg>
+        </span>
+        <span class="brand-name">小白進廠維修紀錄</span>
+      </a>
+
+      <nav class="main-nav" aria-label="主要導覽">
+        <button type="button" class="nav-tab" data-tab="records" aria-current="page">
+          <span class="nav-icon" data-icon="clipboard"></span>
+          <span>維修保養紀錄</span>
+        </button>
+        <button type="button" class="nav-tab" data-tab="analytics">
+          <span class="nav-icon" data-icon="chart"></span>
+          <span>費用分析</span>
+        </button>
+        <button type="button" class="nav-tab" data-tab="garage">
+          <span class="nav-icon" data-icon="car"></span>
+          <span>我的車庫</span>
+        </button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button type="button" class="util-btn cloud-status" id="btn-sync-status" title="共用帳本與同步設定">
+          <span class="util-icon" id="sync-status-icon" data-icon="cloud"></span>
+          <span id="sync-status-label">本機儲存</span>
+        </button>
+        <button type="button" class="util-btn" id="btn-data-manage" title="資料管理與備份">
+          <span class="util-icon" data-icon="database"></span>
+          <span class="util-text">資料管理</span>
+        </button>
+        <button type="button" class="util-btn icon-only" id="btn-help" title="使用說明" aria-label="使用說明">
+          <span class="util-icon" data-icon="help"></span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-content" id="app-main">
+    <!-- Rendered dynamically by js/app.js -->
+  </main>
+
+  <div class="toast-host" id="toast-host" aria-live="polite"></div>
+
+  <!-- Modal Host -->
+  <dialog id="app-modal" class="modal" aria-modal="true"></dialog>
+  <dialog id="picker-modal" class="modal modal-picker" aria-modal="true"></dialog>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
