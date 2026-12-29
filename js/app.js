@@ -5,6 +5,7 @@ import {
   renderCarIllustration,
   getEnglishSubtitle
 } from './catalog.js';
+import { PUBLIC_LEDGER } from './config.js';
 import {
   genId,
   getUserProfile,
@@ -16,7 +17,6 @@ import {
   formatKm,
   hasMaintenance,
   hasDetailing,
-  createEmptyState,
   createSampleState,
   normalizeState,
   loadState,
@@ -29,6 +29,7 @@ import {
   loadSyncConfig,
   saveSyncConfig,
   clearSyncConfig,
+  fetchPublicLedger,
   createSecretGist,
   syncWithGist
 } from './sync.js';
@@ -37,10 +38,19 @@ import {
 let state = loadState();
 let profile = getUserProfile();
 let syncCfg = loadSyncConfig();
-let syncStatus = syncCfg ? 'synced' : 'local'; // 'local' | 'synced' | 'busy' | 'fail'
+let publicLoading = !syncCfg && Boolean(PUBLIC_LEDGER.gistId || PUBLIC_LEDGER.fallbackUrl);
+let publicLastUpdated = '';
+let syncStatus = syncCfg ? 'synced' : 'public'; // 'public' | 'synced' | 'busy' | 'fail'
 let syncErrorMsg = '';
 let syncInFlight = false;
 let pollTimer = null;
+
+function isEditable() {
+  // When a public ledger is configured, editing requires the owner's GitHub Token
+  // so edits are published cleanly for everyone to see.
+  if (PUBLIC_LEDGER.gistId) return Boolean(syncCfg);
+  return true;
+}
 
 const ui = {
   tab: 'records', // 'records' | 'analytics' | 'garage'
@@ -79,7 +89,7 @@ function showToast(msg) {
     el.style.opacity = '0';
     el.style.transition = 'opacity 0.2s ease';
     setTimeout(() => el.remove(), 220);
-  }, 2400);
+  }, 2500);
 }
 
 function getActiveCar() {
@@ -151,19 +161,19 @@ function getRecordTitleSummary(rec) {
 }
 
 function formatRecordAuthor(by) {
-  if (!by) return '你';
-  return by === profile.name ? (profile.name === '你' ? '你' : profile.name) : by;
+  if (!by) return '車主';
+  return by;
 }
 
 // ===== State Mutation & Cloud Sync =====
-function commitState(nextState, { pushCloud = true } = {}) {
+function commitState(nextState, { pushCloud = true, forceOverwrite = false } = {}) {
   state = saveState({
     ...nextState,
     version: Number(nextState.version || state.version || 1) + 1
   });
   render();
   if (pushCloud && syncCfg) {
-    triggerCloudSync({ pushLocal: true, silent: true });
+    triggerCloudSync({ pushLocal: true, silent: true, forceOverwrite });
   }
 }
 
@@ -174,11 +184,26 @@ function updateSyncBadge() {
   if (!btn || !iconEl || !labelEl) return;
 
   btn.classList.remove('is-synced', 'is-busy', 'is-fail', 'is-local');
+
   if (!syncCfg) {
-    btn.classList.add('is-local');
-    iconEl.innerHTML = icon('cloud');
-    labelEl.textContent = '本機儲存';
-    btn.title = '目前為本機儲存，點擊可設定 GitHub Gist 雙人雲端同步';
+    if (syncStatus === 'busy') {
+      btn.classList.add('is-busy');
+      iconEl.innerHTML = icon('refresh');
+      labelEl.textContent = '載入中…';
+      btn.title = '正在讀取公開帳本最新資料';
+    } else if (syncStatus === 'fail') {
+      btn.classList.add('is-fail');
+      iconEl.innerHTML = icon('cloudOff');
+      labelEl.textContent = '讀取失敗';
+      btn.title = syncErrorMsg || '讀取公開資料失敗，點擊重試或登入';
+    } else {
+      btn.classList.add('is-local');
+      iconEl.innerHTML = icon('cloud');
+      labelEl.textContent = PUBLIC_LEDGER.gistId ? '公開瀏覽' : '本機儲存';
+      btn.title = PUBLIC_LEDGER.gistId
+        ? '目前為公開唯讀模式，點擊可登入編輯權限'
+        : '目前為本機儲存，點擊可設定雲端同步';
+    }
     return;
   }
 
@@ -186,7 +211,7 @@ function updateSyncBadge() {
     btn.classList.add('is-busy');
     iconEl.innerHTML = icon('refresh');
     labelEl.textContent = '同步中…';
-    btn.title = '正在與 GitHub Gist 同步資料';
+    btn.title = '正在同步至公開帳本';
   } else if (syncStatus === 'fail') {
     btn.classList.add('is-fail');
     iconEl.innerHTML = icon('cloudOff');
@@ -197,12 +222,47 @@ function updateSyncBadge() {
     iconEl.innerHTML = icon('cloudCheck');
     labelEl.textContent = '已同步';
     btn.title = syncCfg.lastSyncedAt
-      ? `上次同步：${formatMYT(syncCfg.lastSyncedAt)}`
-      : '已連線至共用帳本';
+      ? `編輯模式 · 上次同步：${formatMYT(syncCfg.lastSyncedAt)}`
+      : '已連線至雲端帳本（可編輯）';
   }
 }
 
-async function triggerCloudSync({ pushLocal = false, silent = false } = {}) {
+async function refreshPublicData({ silent = true } = {}) {
+  if (syncCfg || syncInFlight) return false;
+  syncInFlight = true;
+  syncStatus = 'busy';
+  syncErrorMsg = '';
+  updateSyncBadge();
+
+  try {
+    const res = await fetchPublicLedger();
+    const prevActive = state.book.active;
+    const nextState = res.state;
+    if (prevActive && nextState.book.cars.some(c => c.id === prevActive)) {
+      nextState.book.active = prevActive;
+    }
+    state = saveState(nextState);
+    publicLastUpdated = res.updatedAt || '';
+    publicLoading = false;
+    syncStatus = 'public';
+    updateSyncBadge();
+    render();
+    if (!silent) showToast('已重新載入最新紀錄');
+    return true;
+  } catch (err) {
+    publicLoading = false;
+    syncStatus = 'fail';
+    syncErrorMsg = err?.message || '載入公開資料失敗';
+    updateSyncBadge();
+    render();
+    if (!silent) showToast(syncErrorMsg);
+    return false;
+  } finally {
+    syncInFlight = false;
+  }
+}
+
+async function triggerCloudSync({ pushLocal = false, silent = false, forceOverwrite = false } = {}) {
   if (!syncCfg || syncInFlight) return false;
   syncInFlight = true;
   syncStatus = 'busy';
@@ -210,7 +270,7 @@ async function triggerCloudSync({ pushLocal = false, silent = false } = {}) {
   updateSyncBadge();
 
   try {
-    const res = await syncWithGist(state, syncCfg, { pushLocal });
+    const res = await syncWithGist(state, syncCfg, { pushLocal, forceOverwrite });
     syncCfg = res.cfg;
     state = saveState(res.state);
     syncStatus = 'synced';
@@ -219,7 +279,7 @@ async function triggerCloudSync({ pushLocal = false, silent = false } = {}) {
       render();
     }
     if (!silent) {
-      showToast('已完成雲端同步');
+      showToast('已完成雲端同步，公開頁面已更新');
     }
     return true;
   } catch (err) {
@@ -238,11 +298,14 @@ async function triggerCloudSync({ pushLocal = false, silent = false } = {}) {
 function startPolling() {
   if (pollTimer) clearInterval(pollTimer);
   pollTimer = setInterval(() => {
-    if (!syncCfg) return;
     if (document.hidden) return;
-    if (modalEl.open || pickerEl.open) return; // Never interrupt active typing/modals
-    triggerCloudSync({ pushLocal: false, silent: true });
-  }, 15000);
+    if (modalEl.open || pickerEl.open) return;
+    if (syncCfg) {
+      triggerCloudSync({ pushLocal: false, silent: true });
+    } else if (PUBLIC_LEDGER.gistId) {
+      refreshPublicData({ silent: true });
+    }
+  }, syncCfg ? 15000 : 30000);
 }
 
 // ===== Modal Infrastructure =====
@@ -272,10 +335,17 @@ pickerEl.addEventListener('click', (e) => {
 
 // ===== Hero Card Renderer =====
 function renderHeroCard(car) {
+  const canEdit = isEditable();
   const m = getCarMetrics(car.id);
   const subParts = [];
   if (car.year) subParts.push(`<span>${esc(car.year)} 年式</span>`);
-  const plateLabel = car.plate ? esc(car.plate) : '編輯車輛資料';
+
+  const plateControl = canEdit
+    ? `<button type="button" class="plate-edit-btn" data-action="edit-car" data-car-id="${esc(car.id)}" title="編輯車輛資料">
+         <span>${car.plate ? esc(car.plate) : '編輯車輛資料'}</span>
+         ${icon('pencil')}
+       </button>`
+    : (car.plate ? `<span class="plate-edit-btn" style="cursor:default;"><span>${esc(car.plate)}</span></span>` : '');
 
   const visualHtml = car.image
     ? `<div class="hero-car-frame has-photo"><img src="${esc(car.image)}" alt="${esc(car.name)}" /></div>`
@@ -293,10 +363,11 @@ function renderHeroCard(car) {
           ${icon('bell')}
           <div><strong>保養提醒：</strong>${esc(car.name)} ${esc(reasons.join('、'))}，建議安排進廠保養。</div>
         </div>
-        <div class="banner-actions">
-          <button type="button" class="btn btn-secondary btn-sm" data-action="open-reminder" data-car-id="${esc(car.id)}">調整提醒</button>
-          <button type="button" class="btn btn-primary btn-sm" data-action="add-record">+ 新增紀錄</button>
-        </div>
+        ${canEdit ? `
+          <div class="banner-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-action="open-reminder" data-car-id="${esc(car.id)}">調整提醒</button>
+            <button type="button" class="btn btn-primary btn-sm" data-action="add-record">+ 新增紀錄</button>
+          </div>` : ''}
       </div>`;
   }
 
@@ -312,12 +383,9 @@ function renderHeroCard(car) {
 
         <div class="car-subline">
           ${subParts.join('')}
-          ${subParts.length ? '<span class="car-subline-sep">|</span>' : ''}
-          <button type="button" class="plate-edit-btn" data-action="edit-car" data-car-id="${esc(car.id)}" title="編輯車輛資料">
-            <span>${plateLabel}</span>
-            ${icon('pencil')}
-          </button>
-          ${reminder && !reminder.due ? `<span class="car-subline-sep">|</span><button type="button" class="plate-edit-btn" data-action="open-reminder" data-car-id="${esc(car.id)}">${icon('bell')}<span>下次保養：${esc(reminder.summary)}</span></button>` : ''}
+          ${subParts.length && plateControl ? '<span class="car-subline-sep">|</span>' : ''}
+          ${plateControl}
+          ${reminder && !reminder.due ? `<span class="car-subline-sep">|</span><span class="plate-edit-btn" ${canEdit ? `data-action="open-reminder" data-car-id="${esc(car.id)}" style="cursor:pointer;"` : 'style="cursor:default;"'}>${icon('bell')}<span>下次保養：${esc(reminder.summary)}</span></span>` : ''}
         </div>
 
         <div class="metrics-bar">
@@ -344,14 +412,42 @@ function renderHeroCard(car) {
   `;
 }
 
-// ===== Empty Onboarding View (No Cars Yet) =====
+// ===== Empty Onboarding View =====
 function renderOnboarding() {
+  if (publicLoading) {
+    return `
+      <section class="card empty-state" style="padding: 64px 24px;">
+        <div class="empty-icon">${icon('refresh')}</div>
+        <h3>正在載入公開維修保養紀錄…</h3>
+        <p>請稍候片刻，正在讀取最新的車輛資料。</p>
+      </section>
+    `;
+  }
+
+  if (!isEditable()) {
+    return `
+      <section class="card empty-state" style="padding: 64px 24px;">
+        <div class="empty-icon">${icon('car')}</div>
+        <h3>目前尚無公開的車輛紀錄</h3>
+        <p>若您是車主，請先點擊下方按鈕登入管理員編輯權限，再新增車輛或匯入原站 JSON 備份。</p>
+        <div class="empty-actions">
+          <button type="button" class="btn btn-primary" data-action="open-sync">
+            ${icon('cloud')}<span>管理員登入（解鎖編輯）</span>
+          </button>
+          <button type="button" class="btn btn-secondary" data-action="refresh-public">
+            ${icon('refresh')}<span>重新載入</span>
+          </button>
+        </div>
+      </section>
+    `;
+  }
+
   return `
     <section class="card empty-state" style="padding: 64px 24px;">
       <div class="empty-icon">${icon('car')}</div>
       <h3>歡迎使用「小白進廠維修紀錄」</h3>
       <p>
-        立即新增您的愛車開始記錄維修保養與汽車美容花費；若您之前已有使用 OpenAI 版本，也可以直接匯入原本下載的 JSON 備份檔，完整保留所有車輛與紀錄。
+        立即新增您的愛車開始記錄維修保養與汽車美容花費；若您之前已有使用 OpenAI 版本，也可以直接匯入原本下載的 JSON 備份檔。
       </p>
       <div class="empty-actions">
         <button type="button" class="btn btn-primary" data-action="add-car">
@@ -412,10 +508,8 @@ function renderRecordRowsMarkup(carId) {
         <div class="empty-state">
           <div class="empty-icon">${icon('clipboard')}</div>
           <h3>還沒有維修或美容紀錄</h3>
-          <p>點擊右上角「新增紀錄」，記錄愛車的每一次保養、維修或洗車打蠟。</p>
-          <div class="empty-actions">
-            <button type="button" class="btn btn-primary" data-action="add-record">${icon('plus')}<span>新增第一筆紀錄</span></button>
-          </div>
+          <p>${isEditable() ? '點擊右上角「新增紀錄」，記錄愛車的每一次保養、維修或洗車打蠟。' : '目前這輛車尚未登錄任何紀錄。'}</p>
+          ${isEditable() ? `<div class="empty-actions"><button type="button" class="btn btn-primary" data-action="add-record">${icon('plus')}<span>新增第一筆紀錄</span></button></div>` : ''}
         </div>`,
       footerHtml: `<span>全部紀錄 · <span class="num">0</span> 筆</span><strong>合計 <span class="num">${formatRM(0)}</span></strong>`
     };
@@ -481,6 +575,7 @@ function renderRecordRowsMarkup(carId) {
 }
 
 function renderRecordsView(car) {
+  const canEdit = isEditable();
   const allRecs = getCarRecords(car.id);
   const years = Array.from(new Set(allRecs.map(r => String(r.date || '').slice(0, 4)).filter(Boolean)))
     .sort((a, b) => b.localeCompare(a));
@@ -498,9 +593,10 @@ function renderRecordsView(car) {
         <h2>維修保養紀錄</h2>
         <span class="count-pill num">${allRecs.length}</span>
       </div>
-      <button type="button" class="btn btn-primary" data-action="add-record">
-        ${icon('plus')}<span>新增紀錄</span>
-      </button>
+      ${canEdit
+        ? `<button type="button" class="btn btn-primary" data-action="add-record">${icon('plus')}<span>新增紀錄</span></button>`
+        : `<button type="button" class="btn btn-secondary btn-sm" data-action="open-sync">${icon('pencil')}<span>管理員登入新增</span></button>`
+      }
     </div>
 
     <section class="card">
@@ -668,6 +764,7 @@ function renderAnalyticsView(car) {
 
 // ===== Garage Tab =====
 function renderGarageView() {
+  const canEdit = isEditable();
   const activeCar = getActiveCar();
   const cards = state.book.cars.map((car) => {
     const isActive = activeCar && activeCar.id === car.id;
@@ -684,9 +781,10 @@ function renderGarageView() {
             <h3 class="car-card-title">${esc(car.name)}${car.plate ? ` · ${esc(car.plate)}` : ''}</h3>
             <div class="car-card-sub">${car.year ? `${esc(car.year)} 年式` : '未填寫年式'}</div>
           </div>
-          <button type="button" class="btn btn-secondary btn-icon" data-action="edit-car" data-car-id="${esc(car.id)}" title="編輯車輛" aria-label="編輯 ${esc(car.name)}">
-            ${icon('pencil')}
-          </button>
+          ${canEdit ? `
+            <button type="button" class="btn btn-secondary btn-icon" data-action="edit-car" data-car-id="${esc(car.id)}" title="編輯車輛" aria-label="編輯 ${esc(car.name)}">
+              ${icon('pencil')}
+            </button>` : ''}
         </div>
 
         <div class="car-card-thumb">${thumb}</div>
@@ -702,9 +800,10 @@ function renderGarageView() {
           </div>` : ''}
 
         <div class="car-card-actions">
-          <button type="button" class="btn btn-secondary btn-sm" data-action="open-reminder" data-car-id="${esc(car.id)}">
-            ${icon('bell')}<span>保養提醒</span>
-          </button>
+          ${canEdit
+            ? `<button type="button" class="btn btn-secondary btn-sm" data-action="open-reminder" data-car-id="${esc(car.id)}">${icon('bell')}<span>保養提醒</span></button>`
+            : '<span></span>'
+          }
           ${isActive
             ? `<span class="active-pill">${icon('check')}<span>目前車輛</span></span>`
             : `<button type="button" class="btn btn-soft btn-sm" data-action="select-car" data-car-id="${esc(car.id)}">切換至此車</button>`
@@ -720,9 +819,10 @@ function renderGarageView() {
         <h2>我的車庫</h2>
         <span class="count-pill num">${state.book.cars.length}</span>
       </div>
-      <button type="button" class="btn btn-primary" data-action="add-car">
-        ${icon('plus')}<span>新增車輛</span>
-      </button>
+      ${canEdit
+        ? `<button type="button" class="btn btn-primary" data-action="add-car">${icon('plus')}<span>新增車輛</span></button>`
+        : `<button type="button" class="btn btn-secondary btn-sm" data-action="open-sync">${icon('pencil')}<span>管理員登入管理車庫</span></button>`
+      }
     </div>
 
     ${state.book.cars.length
@@ -734,7 +834,6 @@ function renderGarageView() {
 
 // ===== Main Render =====
 function render() {
-  // Update nav aria-current
   document.querySelectorAll('.nav-tab').forEach((btn) => {
     if (btn.dataset.tab === ui.tab) {
       btn.setAttribute('aria-current', 'page');
@@ -771,9 +870,10 @@ function updateRecordsListOnly() {
 // ===== Modal: Switch Car =====
 function openSwitchCarModal() {
   const active = getActiveCar();
+  const canEdit = isEditable();
   const listHtml = state.book.cars.map((c) => {
     const isCurrent = active && active.id === c.id;
-    const sub = [c.year ? `${c.year}` : '', c.plate || ''].filter(Boolean).join(' · ') || '尚未填寫車牌';
+    const sub = [c.year ? `${c.year} 年式` : '', c.plate || ''].filter(Boolean).join(' · ') || '車輛紀錄';
     return `
       <button type="button" class="car-switch-option ${isCurrent ? 'is-current' : ''}" data-pick-car="${esc(c.id)}">
         <div>
@@ -794,7 +894,7 @@ function openSwitchCarModal() {
         ${listHtml}
       </div>
       <div class="modal-foot">
-        <button type="button" class="btn btn-soft" id="modal-switch-add-car">${icon('plus')}<span>新增車輛</span></button>
+        ${canEdit ? `<button type="button" class="btn btn-soft" id="modal-switch-add-car">${icon('plus')}<span>新增車輛</span></button>` : '<span></span>'}
         <div class="modal-foot-right">
           <button type="button" class="btn btn-secondary" data-close-modal>關閉</button>
         </div>
@@ -821,6 +921,7 @@ function openSwitchCarModal() {
 
 // ===== Modal: Add / Edit Vehicle =====
 function openCarFormModal(carId = null) {
+  if (!isEditable()) return openSyncModal();
   const existing = carId ? state.book.cars.find(c => c.id === carId) : null;
   let uploadedImageData = existing?.image || '';
 
@@ -842,7 +943,7 @@ function openCarFormModal(carId = null) {
             <input id="car-year" class="input num" type="number" min="1886" max="9999" placeholder="例：2024" value="${esc(existing?.year || '')}" />
           </div>
           <div class="field">
-            <label class="field-label" for="car-plate">車牌號碼</label>
+            <label class="field-label" for="car-plate">車牌號碼 <span class="label-hint">公開展示時可留空</span></label>
             <input id="car-plate" class="input" type="text" placeholder="例：ABC 1234" value="${esc(existing?.plate || '')}" />
           </div>
         </div>
@@ -947,7 +1048,7 @@ function openCarFormModal(carId = null) {
         };
       });
       commitState({ ...state, book: { ...state.book, cars: nextCars } });
-      showToast('已更新車輛資料');
+      showToast('已更新車輛資料並同步公開頁');
     } else {
       const newCar = {
         id: genId('car'),
@@ -967,7 +1068,7 @@ function openCarFormModal(carId = null) {
           active: newCar.id
         }
       });
-      showToast(`已新增車輛「${name}」`);
+      showToast(`已新增車輛「${name}」並同步公開頁`);
     }
     closeModal();
   });
@@ -975,6 +1076,7 @@ function openCarFormModal(carId = null) {
 
 // ===== Modal: Maintenance Reminder =====
 function openReminderModal(carId) {
+  if (!isEditable()) return openSyncModal();
   const car = state.book.cars.find(c => c.id === carId);
   if (!car) return;
 
@@ -1068,7 +1170,6 @@ function openItemPickerModal(kind, currentSelection, onConfirm) {
     }
 
     for (const grp of catalog) {
-      // Avoid duplicating quick items when searching or viewing selected-only
       if (grp.quick && (q || catFilter === 'selected')) continue;
       if (catFilter !== 'all' && catFilter !== 'selected' && grp.category !== catFilter) continue;
 
@@ -1183,6 +1284,7 @@ function openItemPickerModal(kind, currentSelection, onConfirm) {
 
 // ===== Modal: Add / Edit Record =====
 function openRecordFormModal(recordId = null) {
+  if (!isEditable()) return openSyncModal();
   const car = getActiveCar();
   if (!car) {
     openCarFormModal(null);
@@ -1405,7 +1507,7 @@ function openRecordFormModal(recordId = null) {
         rev: existing ? Number(existing._sync?.rev || 1) + 1 : 1,
         at: now,
         by: profile.name,
-        creator: existing?. _sync?.creator || profile.name
+        creator: existing?._sync?.creator || profile.name
       }
     };
 
@@ -1415,12 +1517,13 @@ function openRecordFormModal(recordId = null) {
 
     commitState({ ...state, book: { ...state.book, records: nextRecords } });
     closeModal();
-    showToast(existing ? '已更新紀錄' : '已新增紀錄');
+    showToast(existing ? '已更新紀錄並同步公開頁' : '已新增紀錄並同步公開頁');
   });
 }
 
 // ===== Modal: Record Detail =====
 function openRecordDetailModal(recordId) {
+  const canEdit = isEditable();
   const rec = state.book.records.find(r => r.id === recordId);
   if (!rec) return;
   const car = state.book.cars.find(c => c.id === rec.car);
@@ -1491,10 +1594,10 @@ function openRecordDetailModal(recordId) {
         </div>
       </div>
       <div class="modal-foot">
-        <button type="button" class="btn btn-danger" id="btn-detail-delete">${icon('trash')}<span>刪除</span></button>
+        ${canEdit ? `<button type="button" class="btn btn-danger" id="btn-detail-delete">${icon('trash')}<span>刪除</span></button>` : '<span></span>'}
         <div class="modal-foot-right">
           <button type="button" class="btn btn-secondary" data-close-modal>關閉</button>
-          <button type="button" class="btn btn-primary" id="btn-detail-edit">${icon('pencil')}<span>編輯紀錄</span></button>
+          ${canEdit ? `<button type="button" class="btn btn-primary" id="btn-detail-edit">${icon('pencil')}<span>編輯紀錄</span></button>` : ''}
         </div>
       </div>
     </div>
@@ -1528,6 +1631,7 @@ function openRecordDetailModal(recordId) {
 
 // ===== Modal: Trash / Recently Deleted =====
 function openTrashModal() {
+  if (!isEditable()) return openSyncModal();
   const rows = state.trash.length
     ? state.trash.map((t) => {
         const rec = t.record;
@@ -1560,7 +1664,7 @@ function openTrashModal() {
       </div>
       <div class="modal-body">
         <p style="margin:0 0 14px;font-size:13.5px;color:var(--sub);">
-          復原後，該筆費用會重新計入原車輛的統計。
+          復原後，該筆費用會重新計入原車輛的統計並同步至公開頁面。
         </p>
         ${rows}
       </div>
@@ -1591,7 +1695,6 @@ function openTrashModal() {
         }
       };
 
-      // If original car no longer exists, attach to active car or create placeholder
       let nextCars = state.book.cars;
       if (!nextCars.some(c => c.id === restored.car)) {
         if (nextCars.length > 0) {
@@ -1642,6 +1745,7 @@ function openTrashModal() {
 
 // ===== Modal: Data Management & JSON/CSV Backup =====
 function triggerJsonFileImport() {
+  if (!isEditable()) return openSyncModal();
   const input = document.createElement('input');
   input.type = 'file';
   input.accept = '.json,application/json';
@@ -1660,17 +1764,14 @@ function triggerJsonFileImport() {
         return;
       }
 
-      const hasExisting = state.book.cars.length > 0 || state.book.records.length > 0;
-      if (hasExisting) {
-        const ok = confirm(
-          `偵測到備份檔包含 ${carCount} 輛車、${recCount} 筆紀錄。\n\n按「確定」將以此備份覆蓋目前本機帳本（建議先下載現有備份）。`
-        );
-        if (!ok) return;
-      }
+      const ok = confirm(
+        `偵測到備份檔包含 ${carCount} 輛車、${recCount} 筆紀錄。\n\n按「確定」將以此備份更新公開帳本（建議先確認車牌是否需要公開）。`
+      );
+      if (!ok) return;
 
-      commitState(imported);
+      commitState(imported, { pushCloud: true, forceOverwrite: true });
       closeModal();
-      showToast(`已匯入 ${carCount} 輛車、${recCount} 筆紀錄`);
+      showToast(`已匯入 ${carCount} 輛車、${recCount} 筆紀錄並同步公開`);
     } catch {
       showToast('匯入失敗：請確認這是有效的 JSON 備份檔。');
     }
@@ -1679,6 +1780,7 @@ function triggerJsonFileImport() {
 }
 
 function openDataManageModal() {
+  const canEdit = isEditable();
   const recCount = state.book.records.length;
   const trashCount = state.trash.length;
 
@@ -1694,8 +1796,8 @@ function openDataManageModal() {
             <div class="action-row-left">
               <div class="action-row-icon">${icon(syncCfg ? 'cloudCheck' : 'cloud')}</div>
               <div>
-                <div class="action-row-title">共用帳本（GitHub Gist 雙人同步）</div>
-                <div class="action-row-sub">${syncCfg ? '已連線 · 每 15 秒自動同步，不干擾輸入' : '目前為本機模式 · 點此設定免伺服器雲端同步'}</div>
+                <div class="action-row-title">${syncCfg ? '共用帳本（已解鎖編輯）' : '管理員登入（解鎖新增與編輯）'}</div>
+                <div class="action-row-sub">${syncCfg ? '已連線公開帳本 · 編輯後即時同步給所有人瀏覽' : '目前為公開唯讀模式 · 車主登入 GitHub Token 後即可更新紀錄'}</div>
               </div>
             </div>
             ${icon('chevronRight')}
@@ -1712,16 +1814,17 @@ function openDataManageModal() {
             ${icon('chevronRight')}
           </button>
 
-          <button type="button" class="action-row" id="dm-import-json">
-            <div class="action-row-left">
-              <div class="action-row-icon">${icon('upload')}</div>
-              <div>
-                <div class="action-row-title">匯入 JSON 備份（相容原站備份檔）</div>
-                <div class="action-row-sub">可直接匯入原 OpenAI 網站或本機版下載的 JSON 檔案</div>
+          ${canEdit ? `
+            <button type="button" class="action-row" id="dm-import-json">
+              <div class="action-row-left">
+                <div class="action-row-icon">${icon('upload')}</div>
+                <div>
+                  <div class="action-row-title">匯入 JSON 備份（相容原站備份檔）</div>
+                  <div class="action-row-sub">匯入原 OpenAI 網站下載的 JSON 檔案並同步更新公開頁</div>
+                </div>
               </div>
-            </div>
-            ${icon('chevronRight')}
-          </button>
+              ${icon('chevronRight')}
+            </button>` : ''}
 
           <button type="button" class="action-row" id="dm-export-csv">
             <div class="action-row-left">
@@ -1734,23 +1837,17 @@ function openDataManageModal() {
             ${icon('chevronRight')}
           </button>
 
-          <button type="button" class="action-row" id="dm-trash">
-            <div class="action-row-left">
-              <div class="action-row-icon">${icon('trash')}</div>
-              <div>
-                <div class="action-row-title">最近刪除</div>
-                <div class="action-row-sub">共 <span class="num">${trashCount}</span> 筆可復原的維修或美容紀錄</div>
+          ${canEdit ? `
+            <button type="button" class="action-row" id="dm-trash">
+              <div class="action-row-left">
+                <div class="action-row-icon">${icon('trash')}</div>
+                <div>
+                  <div class="action-row-title">最近刪除</div>
+                  <div class="action-row-sub">共 <span class="num">${trashCount}</span> 筆可復原的維修或美容紀錄</div>
+                </div>
               </div>
-            </div>
-            ${icon('chevronRight')}
-          </button>
-        </div>
-
-        <div class="banner banner-info" style="margin-top:16px;margin-bottom:0;">
-          <div class="banner-left">
-            ${icon('database')}
-            <div style="font-size:13px;">本網站託管於 GitHub Pages，所有資料預設存在您的瀏覽器中；若啟用 GitHub Gist 同步，金鑰也僅保存在各自裝置本機，不會上傳至公開程式碼庫。</div>
-          </div>
+              ${icon('chevronRight')}
+            </button>` : ''}
         </div>
       </div>
       <div class="modal-foot">
@@ -1775,15 +1872,15 @@ function openDataManageModal() {
   modalEl.querySelector('#dm-trash')?.addEventListener('click', openTrashModal);
 }
 
-// ===== Modal: Shared Ledger / GitHub Gist Duo Sync =====
+// ===== Modal: Public View / Owner Editor Login =====
 function openSyncModal() {
-  const initialLetter = (profile.name || '你').slice(0, 1).toUpperCase();
+  const initialLetter = (profile.name || '車').slice(0, 1).toUpperCase();
 
   if (syncCfg) {
     openModal(`
       <div class="modal-shell">
         <div class="modal-head">
-          <h3>共用帳本</h3>
+          <h3>共用帳本（編輯模式）</h3>
           <button type="button" class="modal-close" data-close-modal aria-label="關閉">${icon('close')}</button>
         </div>
         <div class="modal-body">
@@ -1792,7 +1889,7 @@ function openSyncModal() {
             <div style="flex:1;min-width:0;">
               <div style="font-weight:720;font-size:15px;">${esc(profile.name)} · 可查看、新增與修改全部紀錄</div>
               <div style="font-size:12.5px;color:var(--muted);margin-top:2px;">
-                ${syncCfg.lastSyncedAt ? `上次同步：${esc(formatMYT(syncCfg.lastSyncedAt))}` : '已連線至 GitHub 私密 Gist'}
+                ${syncCfg.lastSyncedAt ? `上次同步：${esc(formatMYT(syncCfg.lastSyncedAt))}` : '已連線至公開雲端帳本'}
               </div>
             </div>
           </div>
@@ -1800,18 +1897,18 @@ function openSyncModal() {
           <div class="field">
             <label class="field-label" for="sync-display-name">你的顯示名稱（登記人標示）</label>
             <div style="display:flex;gap:8px;">
-              <input id="sync-display-name" class="input" type="text" value="${esc(profile.name)}" placeholder="例：你 / Phoebie" />
+              <input id="sync-display-name" class="input" type="text" value="${esc(profile.name)}" placeholder="例：車主 / Phoebie" />
               <button type="button" class="btn btn-secondary" id="btn-save-name">儲存名稱</button>
             </div>
           </div>
 
           <div class="field">
-            <label class="field-label">共用帳本 Gist ID（分享給另一半連線用）</label>
+            <label class="field-label">雲端帳本 Gist ID</label>
             <div style="display:flex;gap:8px;">
               <input class="input num" type="text" readonly value="${esc(syncCfg.gistId)}" />
               <button type="button" class="btn btn-soft" id="btn-copy-gist-id">複製 ID</button>
             </div>
-            <div class="field-help">系統每 15 秒會於背景檢查最新紀錄（開啟編輯視窗時不會打斷輸入），同時編輯不同紀錄時會自動合併。</div>
+            <div class="field-help">你新增或修改的每一筆紀錄都會即時更新至公開頁面，其他人免登入即可直接查看最新資料。</div>
           </div>
 
           ${syncStatus === 'fail' && syncErrorMsg ? `<div class="form-error">上次同步發生問題：${esc(syncErrorMsg)}</div>` : ''}
@@ -1822,7 +1919,7 @@ function openSyncModal() {
                 <div class="action-row-icon">${icon('refresh')}</div>
                 <div>
                   <div class="action-row-title">立即同步</div>
-                  <div class="action-row-sub">重新讀取雲端的最新紀錄並合併本機變更</div>
+                  <div class="action-row-sub">重新讀取雲端最新紀錄並同步本機變更</div>
                 </div>
               </div>
               ${icon('chevronRight')}
@@ -1841,7 +1938,7 @@ function openSyncModal() {
           </div>
         </div>
         <div class="modal-foot">
-          <button type="button" class="btn btn-danger-ghost" id="btn-disconnect-sync">中斷雲端同步</button>
+          <button type="button" class="btn btn-danger-ghost" id="btn-disconnect-sync">登出編輯權限</button>
           <div class="modal-foot-right">
             <button type="button" class="btn btn-primary" data-close-modal>知道了</button>
           </div>
@@ -1850,7 +1947,7 @@ function openSyncModal() {
     `);
 
     modalEl.querySelector('#btn-save-name')?.addEventListener('click', () => {
-      const val = modalEl.querySelector('#sync-display-name').value.trim() || '你';
+      const val = modalEl.querySelector('#sync-display-name').value.trim() || '車主';
       profile = saveUserProfile({ ...profile, name: val });
       showToast(`顯示名稱已更新為「${profile.name}」`);
       openSyncModal();
@@ -1873,67 +1970,72 @@ function openSyncModal() {
     modalEl.querySelector('#btn-sync-trash')?.addEventListener('click', openTrashModal);
 
     modalEl.querySelector('#btn-disconnect-sync')?.addEventListener('click', () => {
-      if (!confirm('要中斷 GitHub Gist 雲端同步嗎？目前本機的紀錄會完整保留，不會被刪除。')) return;
+      if (!confirm('要登出編輯權限並切回公開唯讀瀏覽嗎？（雲端紀錄不會受影響）')) return;
       clearSyncConfig();
       syncCfg = null;
-      syncStatus = 'local';
+      syncStatus = 'public';
       updateSyncBadge();
-      showToast('已切換回本機儲存模式');
+      render();
+      showToast('已切回公開瀏覽模式');
       openSyncModal();
     });
     return;
   }
 
-  // Not configured yet: setup form
+  // Public read-only viewer -> Owner login modal
   openModal(`
     <div class="modal-shell">
       <div class="modal-head">
-        <h3>共用帳本與同步設定</h3>
+        <h3>公開瀏覽 · 管理員登入</h3>
         <button type="button" class="modal-close" data-close-modal aria-label="關閉">${icon('close')}</button>
       </div>
       <div class="modal-body">
         <div class="banner banner-info" style="margin-bottom:14px;">
           <div class="banner-left">
-            ${icon('cloud')}
-            <div style="font-size:13px;">平時不設定即可在本機離線使用；若想讓兩人（手機／電腦）免費即時共用同一份帳本，可綁定一個 <strong>GitHub 私密 Gist</strong>。</div>
+            ${icon('cloudCheck')}
+            <div style="font-size:13px;">
+              <strong>目前為公開瀏覽模式</strong>：任何人打開此網址都能直接查看最新保養與美容紀錄。
+              ${publicLastUpdated ? `<br/>最後更新：${esc(formatMYT(publicLastUpdated))}` : ''}
+            </div>
           </div>
         </div>
 
         <div id="sync-setup-err" class="form-error" style="display:none;"></div>
 
         <div class="field">
-          <label class="field-label" for="setup-name">你的顯示名稱</label>
-          <input id="setup-name" class="input" type="text" placeholder="例：你 / Phoebie" value="${esc(profile.name)}" />
+          <label class="field-label" for="setup-name">編輯者顯示名稱</label>
+          <input id="setup-name" class="input" type="text" placeholder="例：車主 / Phoebie" value="${esc(profile.name === '你' ? '車主' : profile.name)}" />
         </div>
 
         <div class="field">
           <label class="field-label" for="setup-token">GitHub Personal Access Token <span class="req">*</span></label>
-          <input id="setup-token" class="input" type="password" placeholder="ghp_xxxx 或 github_pat_xxxx（需勾選 gist 權限）" autocomplete="off" />
-          <div class="field-help">Token 僅儲存在你自己的瀏覽器本機，絕不會傳送到其他第三方伺服器。</div>
+          <input id="setup-token" class="input" type="password" placeholder="ghp_xxxx（需勾選 gist 權限）" autocomplete="off" />
+          <div class="field-help">Token 僅儲存在你自己的瀏覽器裡，絕不會公開給訪客看到。</div>
         </div>
 
-        <div class="field">
-          <label class="field-label" for="setup-gist-id">現有 Gist ID <span class="label-hint">第一次建立請留空</span></label>
-          <input id="setup-gist-id" class="input num" type="text" placeholder="若要加入另一半已建立的帳本，請貼上 Gist ID" autocomplete="off" />
-        </div>
+        <details style="margin-bottom:14px;font-size:13px;color:var(--sub);">
+          <summary style="cursor:pointer;font-weight:620;color:var(--muted);">進階：帳本 Gist ID（已自動帶入）</summary>
+          <div class="field" style="margin-top:8px;">
+            <input id="setup-gist-id" class="input num" type="text" value="${esc(PUBLIC_LEDGER.gistId)}" />
+          </div>
+        </details>
 
-        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px;">
-          <button type="button" class="btn btn-primary" id="btn-create-gist">建立新的私密共用帳本</button>
-          <button type="button" class="btn btn-secondary" id="btn-connect-gist">連線至現有 Gist ID</button>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-primary" id="btn-connect-gist">解鎖編輯權限</button>
+          <button type="button" class="btn btn-secondary" id="btn-refresh-public-now">${icon('refresh')}<span>重新載入最新紀錄</span></button>
         </div>
 
         <details style="margin-top:16px;font-size:13px;color:var(--sub);background:#f8fafd;border:1px solid var(--line-soft);border-radius:10px;padding:10px 12px;">
-          <summary style="cursor:pointer;font-weight:680;color:var(--ink);">如何 30 秒取得 GitHub Gist Token？</summary>
+          <summary style="cursor:pointer;font-weight:680;color:var(--ink);">車主如何 30 秒取得編輯用的 GitHub Token？</summary>
           <ol style="margin:8px 0 0;padding-left:18px;line-height:1.65;">
-            <li>登入 GitHub，前往 <strong>Settings → Developer settings → Personal access tokens → Tokens (classic)</strong>。</li>
+            <li>登入 GitHub（帳號 <strong>${esc(PUBLIC_LEDGER.owner || 'maviscwling')}</strong>），前往 <strong>Settings → Developer settings → Personal access tokens → Tokens (classic)</strong>。</li>
             <li>點擊 <strong>Generate new token (classic)</strong>，只勾選 <strong>gist</strong> 權限即可。</li>
-            <li>複製產生的 Token 貼到上方欄位，點「建立新的私密共用帳本」即自動建立私密帳本。</li>
-            <li>把產生的 <strong>Gist ID</strong> 與同一組 Token（或同帳號另一組 Token）貼到第二台裝置，即可雙人即時同步！</li>
+            <li>複製產生的 Token 貼到上方欄位，點「<strong>解鎖編輯權限</strong>」就能新增、編輯與刪除紀錄，所有訪客重整網頁就會立刻看到更新！</li>
           </ol>
         </details>
       </div>
       <div class="modal-foot">
-        <button type="button" class="btn btn-secondary btn-sm" id="btn-only-save-name">僅儲存顯示名稱</button>
+        <span></span>
         <div class="modal-foot-right">
           <button type="button" class="btn btn-secondary" data-close-modal>關閉</button>
         </div>
@@ -1947,53 +2049,21 @@ function openSyncModal() {
     errEl.style.display = 'block';
   };
 
-  modalEl.querySelector('#btn-only-save-name')?.addEventListener('click', () => {
-    const val = modalEl.querySelector('#setup-name').value.trim() || '你';
-    profile = saveUserProfile({ ...profile, name: val });
-    showToast(`已儲存顯示名稱「${profile.name}」`);
+  modalEl.querySelector('#btn-refresh-public-now')?.addEventListener('click', async () => {
+    await refreshPublicData({ silent: false });
     closeModal();
-    render();
-  });
-
-  modalEl.querySelector('#btn-create-gist')?.addEventListener('click', async (e) => {
-    const btn = e.currentTarget;
-    const token = modalEl.querySelector('#setup-token').value.trim();
-    const name = modalEl.querySelector('#setup-name').value.trim() || '你';
-    if (!token) return showErr('請先輸入 GitHub Personal Access Token。');
-
-    btn.disabled = true;
-    btn.textContent = '建立中…';
-    errEl.style.display = 'none';
-    try {
-      profile = saveUserProfile({ ...profile, name });
-      const created = await createSecretGist(token, state);
-      syncCfg = saveSyncConfig({
-        token,
-        gistId: created.gistId,
-        lastUpdatedAt: created.updatedAt,
-        lastSyncedAt: new Date().toISOString()
-      });
-      syncStatus = 'synced';
-      updateSyncBadge();
-      showToast('已建立私密共用帳本並完成同步！');
-      openSyncModal();
-    } catch (err) {
-      showErr(err.message || '建立私密 Gist 失敗');
-      btn.disabled = false;
-      btn.textContent = '建立新的私密共用帳本';
-    }
   });
 
   modalEl.querySelector('#btn-connect-gist')?.addEventListener('click', async (e) => {
     const btn = e.currentTarget;
     const token = modalEl.querySelector('#setup-token').value.trim();
-    const gistId = modalEl.querySelector('#setup-gist-id').value.trim();
-    const name = modalEl.querySelector('#setup-name').value.trim() || '你';
+    const gistId = (modalEl.querySelector('#setup-gist-id')?.value || PUBLIC_LEDGER.gistId).trim();
+    const name = modalEl.querySelector('#setup-name').value.trim() || '車主';
     if (!token) return showErr('請先輸入 GitHub Personal Access Token。');
-    if (!gistId) return showErr('請輸入要連線的 Gist ID（若是第一次建立請按左邊按鈕）。');
+    if (!gistId) return showErr('請輸入 Gist ID。');
 
     btn.disabled = true;
-    btn.textContent = '連線中…';
+    btn.textContent = '驗證中…';
     errEl.style.display = 'none';
     try {
       profile = saveUserProfile({ ...profile, name });
@@ -2003,13 +2073,14 @@ function openSyncModal() {
       state = saveState(res.state);
       syncStatus = 'synced';
       updateSyncBadge();
+      startPolling();
       render();
-      showToast('已連線至共用帳本並同步最新資料！');
+      showToast('已解鎖編輯權限！之後修改會即時同步公開');
       openSyncModal();
     } catch (err) {
-      showErr(err.message || '連線失敗，請確認 Token 與 Gist ID');
+      showErr(err.message || '驗證失敗，請確認 Token 已勾選 gist 權限');
       btn.disabled = false;
-      btn.textContent = '連線至現有 Gist ID';
+      btn.textContent = '解鎖編輯權限';
     }
   });
 }
@@ -2018,16 +2089,16 @@ function openSyncModal() {
 function openHelpModal() {
   const faqs = [
     {
-      q: '1. 如何新增維修保養或汽車美容紀錄？',
-      a: '在「維修保養紀錄」分頁點擊「+ 新增紀錄」，填寫日期、里程數 (km)、選擇服務類別與具體項目，並輸入本次總費用 (RM) 與商家名稱即可儲存。'
+      q: '1. 別人打開網址就能看到車子保養與美容紀錄嗎？',
+      a: '是的！網站會自動載入最新的公開帳本資料，任何人點開網址就能直接瀏覽車輛概況、保養／美容明細與費用分析，完全不需要登入。'
     },
     {
-      q: '2. 同一張單據同時做了保養與洗車美容怎麼記？',
+      q: '2. 車主該如何新增、編輯或刪除紀錄？',
+      a: '點擊右上角「公開瀏覽」開啟管理員登入視窗，輸入一次具有 gist 權限的 GitHub Token 即可解鎖編輯功能。每次儲存後會即時更新，別人重整網頁就能看到最新紀錄。'
+    },
+    {
+      q: '3. 同一張單據同時做了保養與洗車美容怎麼記？',
       a: '在「服務類別」同時勾選「維修保養」與「汽車美容」，分別挑選項目並輸入單據總金額即可，不需要拆成兩筆重複計算。'
-    },
-    {
-      q: '3. 匯入舊版或原站備份後，自訂文字會不見嗎？',
-      a: '不會。本網站完整相容 car-journal/2 格式，原本的自訂項目與備註文字都會原封不動保留並顯示。'
     },
     {
       q: '4. 刪除紀錄後可以復原嗎？',
@@ -2038,16 +2109,12 @@ function openHelpModal() {
       a: '點開「汽車美容項目」選擇器後，支援中英文搜尋（例如輸入 Wash、Wax、Coating、Watermark、PPF、Interior），快速勾選多個項目。'
     },
     {
-      q: '6. 如何透過 GitHub Pages 實現兩人共用帳本？',
-      a: '點擊右上角「本機儲存」開啟「共用帳本」設定，綁定一組擁有 gist 權限的 GitHub Token 即可自動建立私密 Gist；將 Gist ID 貼到另一半的手機後，雙方每 15 秒會自動同步最新紀錄。'
+      q: '6. 兩人可以同時使用編輯權限嗎？',
+      a: '可以！只要兩支手機都輸入具有 gist 權限的 Token，系統每 15 秒會自動同步並依照修訂版本智慧合併，同時新增不同紀錄也不會互相覆蓋。'
     },
     {
-      q: '7. 兩人同時新增紀錄會互相覆蓋嗎？',
-      a: '同步前系統會先抓回雲端最新資料，依照每筆紀錄與車輛的修訂版本及時間戳記進行智慧合併，因此兩人同時新增不同單據時不會互相蓋掉。'
-    },
-    {
-      q: '8. 如何從原本的 OpenAI 網站搬家過來？',
-      a: '在原網站點擊「資料管理 → 下載完整備份」取得 JSON 檔案，再到這裡點擊「資料管理 → 匯入 JSON 備份」，就能把所有車輛、紀錄、提醒與相片一次完整匯入！'
+      q: '7. 如何從原本的 OpenAI 網站搬家資料過來？',
+      a: '先登入管理員編輯權限，再點擊「資料管理 → 匯入 JSON 備份」，選擇從原網站下載的備份檔，就能一次完整更新並公開。'
     }
   ];
 
@@ -2116,6 +2183,8 @@ function bindEvents() {
     else if (action === 'add-car') openCarFormModal(null);
     else if (action === 'edit-car') openCarFormModal(actEl.dataset.carId);
     else if (action === 'open-reminder') openReminderModal(actEl.dataset.carId);
+    else if (action === 'open-sync') openSyncModal();
+    else if (action === 'refresh-public') refreshPublicData({ silent: false });
     else if (action === 'select-car') {
       state.book.active = actEl.dataset.carId;
       saveState(state);
@@ -2135,7 +2204,7 @@ function bindEvents() {
       triggerJsonFileImport();
     } else if (action === 'load-sample') {
       commitState(createSampleState(), { pushCloud: false });
-      showToast('已載入範例資料（可隨時編輯、刪除或匯入您的備份）');
+      showToast('已載入範例資料');
     }
   });
 
@@ -2160,8 +2229,9 @@ function bindEvents() {
   });
 
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && syncCfg && !modalEl.open && !pickerEl.open) {
-      triggerCloudSync({ pushLocal: false, silent: true });
+    if (!document.hidden && !modalEl.open && !pickerEl.open) {
+      if (syncCfg) triggerCloudSync({ pushLocal: false, silent: true });
+      else if (PUBLIC_LEDGER.gistId) refreshPublicData({ silent: true });
     }
   });
 }
@@ -2173,4 +2243,6 @@ render();
 startPolling();
 if (syncCfg) {
   triggerCloudSync({ pushLocal: false, silent: true });
+} else if (PUBLIC_LEDGER.gistId || PUBLIC_LEDGER.fallbackUrl) {
+  refreshPublicData({ silent: true });
 }
