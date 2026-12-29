@@ -30,9 +30,9 @@ import {
   saveSyncConfig,
   clearSyncConfig,
   fetchPublicLedger,
-  createSecretGist,
+  verifyEditorToken,
   syncWithGist
-} from './sync.js';
+} from './sync.js?v=2';
 
 // ===== Application Runtime State =====
 let state = loadState();
@@ -43,6 +43,8 @@ let publicLastUpdated = '';
 let syncStatus = syncCfg ? 'synced' : 'public'; // 'public' | 'synced' | 'busy' | 'fail'
 let syncErrorMsg = '';
 let syncInFlight = false;
+let pendingPush = false;
+let pendingForceOverwrite = false;
 let pollTimer = null;
 
 function isEditable() {
@@ -263,7 +265,14 @@ async function refreshPublicData({ silent = true } = {}) {
 }
 
 async function triggerCloudSync({ pushLocal = false, silent = false, forceOverwrite = false } = {}) {
-  if (!syncCfg || syncInFlight) return false;
+  if (!syncCfg) return false;
+  if (syncInFlight) {
+    if (pushLocal) {
+      pendingPush = true;
+      if (forceOverwrite) pendingForceOverwrite = true;
+    }
+    return false;
+  }
   syncInFlight = true;
   syncStatus = 'busy';
   syncErrorMsg = '';
@@ -286,12 +295,18 @@ async function triggerCloudSync({ pushLocal = false, silent = false, forceOverwr
     syncStatus = 'fail';
     syncErrorMsg = err?.message || '網路或權限錯誤';
     updateSyncBadge();
-    if (!silent) {
+    if (!silent || pushLocal) {
       showToast(`同步失敗：${syncErrorMsg}`);
     }
     return false;
   } finally {
     syncInFlight = false;
+    if (pendingPush && syncCfg) {
+      const doForce = pendingForceOverwrite;
+      pendingPush = false;
+      pendingForceOverwrite = false;
+      triggerCloudSync({ pushLocal: true, silent: true, forceOverwrite: doForce });
+    }
   }
 }
 
@@ -2067,6 +2082,7 @@ function openSyncModal() {
     errEl.style.display = 'none';
     try {
       profile = saveUserProfile({ ...profile, name });
+      await verifyEditorToken(token, gistId);
       const tempCfg = { token, gistId, lastUpdatedAt: '', lastSyncedAt: '' };
       const res = await syncWithGist(state, tempCfg, { pushLocal: false });
       syncCfg = res.cfg;
@@ -2075,7 +2091,7 @@ function openSyncModal() {
       updateSyncBadge();
       startPolling();
       render();
-      showToast('已解鎖編輯權限！之後修改會即時同步公開');
+      showToast('已驗證並解鎖編輯權限！之後修改會即時同步公開');
       openSyncModal();
     } catch (err) {
       showErr(err.message || '驗證失敗，請確認 Token 已勾選 gist 權限');
