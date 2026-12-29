@@ -37,11 +37,13 @@ export function clearSyncConfig() {
   localStorage.removeItem(SYNC_CFG_KEY);
 }
 
-function buildHeaders(token) {
+function buildHeaders(token, { hasBody = false } = {}) {
   const headers = {
-    Accept: 'application/vnd.github+json',
-    'Content-Type': 'application/json'
+    Accept: 'application/vnd.github+json'
   };
+  if (hasBody) {
+    headers['Content-Type'] = 'application/json';
+  }
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
@@ -49,14 +51,58 @@ function buildHeaders(token) {
 }
 
 async function parseGitHubError(res) {
-  if (res.status === 401) return 'GitHub Token 無效或已過期，請重新確認。';
-  if (res.status === 403) return '權限不足或 API 存取受限，請確認 Token 已勾選 gist 讀寫權限。';
-  if (res.status === 404) return '找不到指定的 Gist ID，請檢查是否貼錯或無權限存取。';
+  let detail = '';
   try {
     const data = await res.json();
-    if (data?.message) return `GitHub API 錯誤：${data.message}`;
+    if (data?.message) detail = data.message;
   } catch { /* ignore */ }
-  return `同步請求失敗（HTTP ${res.status}）`;
+  if (res.status === 401) return `GitHub Token 無效或已過期（HTTP 401${detail ? `: ${detail}` : ''}）。`;
+  if (res.status === 403) return `權限不足，請確認 Token 為 Classic Token 且已勾選 gist 權限（HTTP 403${detail ? `: ${detail}` : ''}）。`;
+  if (res.status === 404) return `找不到該 Gist 或此 Token 無權限修改（請確認是用帳號 ${PUBLIC_LEDGER.owner} 產生且有勾選 gist 權限，HTTP 404）。`;
+  return `同步請求失敗（HTTP ${res.status}${detail ? `: ${detail}` : ''}）`;
+}
+
+/**
+ * Verify that the token is valid, belongs to the Gist owner, and has gist write scope.
+ */
+export async function verifyEditorToken(token, gistId) {
+  const cleanToken = String(token || '').trim();
+  if (!cleanToken) throw new Error('請先輸入 GitHub Personal Access Token。');
+
+  const userRes = await fetch('https://api.github.com/user', {
+    method: 'GET',
+    headers: buildHeaders(cleanToken),
+    cache: 'no-store'
+  });
+  if (!userRes.ok) {
+    throw new Error(await parseGitHubError(userRes));
+  }
+  const userData = await userRes.json();
+  const login = userData?.login || '';
+  const scopesHeader = userRes.headers.get('X-OAuth-Scopes');
+  if (scopesHeader !== null) {
+    const scopes = scopesHeader.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+    if (!scopes.includes('gist')) {
+      throw new Error(`此 Token（@${login}）未勾選 gist 權限！請至 GitHub 重新產生 Classic Token 並務必勾選「gist」。`);
+    }
+  }
+
+  // Verify gist exists and check ownership
+  const gistRes = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
+    method: 'GET',
+    headers: buildHeaders(cleanToken),
+    cache: 'no-store'
+  });
+  if (!gistRes.ok) {
+    throw new Error(await parseGitHubError(gistRes));
+  }
+  const gistData = await gistRes.json();
+  const gistOwner = gistData?.owner?.login || '';
+  if (gistOwner && login && gistOwner.toLowerCase() !== login.toLowerCase()) {
+    throw new Error(`此 Token 屬於 GitHub 帳號 @${login}，但公開帳本屬於 @${gistOwner}，因此無法寫入修改。請使用 @${gistOwner} 帳號產生 Token。`);
+  }
+
+  return { login, gistOwner };
 }
 
 /**
@@ -135,7 +181,7 @@ export async function createSecretGist(token, state, { isPublic = false } = {}) 
   const payload = normalizeState(state);
   const res = await fetch('https://api.github.com/gists', {
     method: 'POST',
-    headers: buildHeaders(cleanToken),
+    headers: buildHeaders(cleanToken, { hasBody: true }),
     body: JSON.stringify({
       description: '小白進廠維修紀錄 · 共用帳本資料（car-journal/2）',
       public: Boolean(isPublic),
@@ -200,7 +246,7 @@ export async function updateGist(token, gistId, state) {
   const payload = normalizeState(state);
   const res = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
     method: 'PATCH',
-    headers: buildHeaders(token),
+    headers: buildHeaders(token, { hasBody: true }),
     body: JSON.stringify({
       files: {
         [GIST_FILENAME]: {
