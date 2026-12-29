@@ -1,8 +1,9 @@
-// Optional GitHub Gist Duo Sync (serverless 2-person cloud sync for GitHub Pages)
+// Public Gist reader + Authenticated GitHub Gist Duo Sync
 import { mergeStates, normalizeState } from './storage.js';
+import { PUBLIC_LEDGER } from './config.js';
 
 const SYNC_CFG_KEY = 'car_journal_duo_gist_cfg_v1';
-const GIST_FILENAME = 'car-journal-data.json';
+const GIST_FILENAME = PUBLIC_LEDGER.filename || 'car-journal-data.json';
 
 export function loadSyncConfig() {
   try {
@@ -24,7 +25,7 @@ export function loadSyncConfig() {
 export function saveSyncConfig(cfg) {
   const clean = {
     token: String(cfg.token || '').trim(),
-    gistId: String(cfg.gistId || '').trim(),
+    gistId: String(cfg.gistId || PUBLIC_LEDGER.gistId || '').trim(),
     lastUpdatedAt: cfg.lastUpdatedAt || '',
     lastSyncedAt: cfg.lastSyncedAt || new Date().toISOString()
   };
@@ -37,16 +38,19 @@ export function clearSyncConfig() {
 }
 
 function buildHeaders(token) {
-  return {
-    Authorization: `Bearer ${token}`,
+  const headers = {
     Accept: 'application/vnd.github+json',
     'Content-Type': 'application/json'
   };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
 }
 
 async function parseGitHubError(res) {
   if (res.status === 401) return 'GitHub Token 無效或已過期，請重新確認。';
-  if (res.status === 403) return '權限不足，請確認 Token 已勾選 gist 讀寫權限。';
+  if (res.status === 403) return '權限不足或 API 存取受限，請確認 Token 已勾選 gist 讀寫權限。';
   if (res.status === 404) return '找不到指定的 Gist ID，請檢查是否貼錯或無權限存取。';
   try {
     const data = await res.json();
@@ -55,7 +59,76 @@ async function parseGitHubError(res) {
   return `同步請求失敗（HTTP ${res.status}）`;
 }
 
-export async function createSecretGist(token, state) {
+/**
+ * Unauthenticated read for all public visitors.
+ * Order:
+ *  1) GitHub Gist API (freshest immediately after owner edits)
+ *  2) Gist raw URL (no API rate limit)
+ *  3) Local bundled ./data.json fallback
+ */
+export async function fetchPublicLedger() {
+  const { owner, gistId, filename, fallbackUrl } = PUBLIC_LEDGER;
+
+  if (gistId) {
+    // 1. Fresh GitHub API
+    try {
+      const res = await fetch(`https://api.github.com/gists/${encodeURIComponent(gistId)}`, {
+        method: 'GET',
+        headers: { Accept: 'application/vnd.github+json' },
+        cache: 'no-store'
+      });
+      if (res.ok) {
+        const data = await res.json();
+        const fileObj = data.files?.[filename] || Object.values(data.files || {})[0];
+        if (fileObj) {
+          let text = fileObj.content || '';
+          if (fileObj.truncated && fileObj.raw_url) {
+            const rawRes = await fetch(fileObj.raw_url, { cache: 'no-store' });
+            if (rawRes.ok) text = await rawRes.text();
+          }
+          return {
+            state: normalizeState(JSON.parse(text)),
+            updatedAt: data.updated_at || '',
+            source: 'gist-api'
+          };
+        }
+      }
+    } catch { /* fall through */ }
+
+    // 2. Raw Gist URL fallback (no rate limit)
+    if (owner) {
+      try {
+        const rawUrl = `https://gist.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(gistId)}/raw/${encodeURIComponent(filename)}?t=${Date.now()}`;
+        const rawRes = await fetch(rawUrl, { cache: 'no-store' });
+        if (rawRes.ok) {
+          const parsed = await rawRes.json();
+          return {
+            state: normalizeState(parsed),
+            updatedAt: '',
+            source: 'gist-raw'
+          };
+        }
+      } catch { /* fall through */ }
+    }
+  }
+
+  // 3. Static bundled fallback ./data.json
+  if (fallbackUrl) {
+    const res = await fetch(`${fallbackUrl}?t=${Date.now()}`, { cache: 'no-store' });
+    if (res.ok) {
+      const parsed = await res.json();
+      return {
+        state: normalizeState(parsed),
+        updatedAt: '',
+        source: 'static-fallback'
+      };
+    }
+  }
+
+  throw new Error('無法載入公開帳本資料，請稍後再試。');
+}
+
+export async function createSecretGist(token, state, { isPublic = false } = {}) {
   const cleanToken = String(token || '').trim();
   if (!cleanToken) throw new Error('請先輸入 GitHub Personal Access Token。');
 
@@ -65,7 +138,7 @@ export async function createSecretGist(token, state) {
     headers: buildHeaders(cleanToken),
     body: JSON.stringify({
       description: '小白進廠維修紀錄 · 共用帳本資料（car-journal/2）',
-      public: false,
+      public: Boolean(isPublic),
       files: {
         [GIST_FILENAME]: {
           content: JSON.stringify(payload, null, 2)
@@ -148,13 +221,23 @@ export async function updateGist(token, gistId, state) {
 }
 
 /**
- * Full bidirectional sync:
+ * Full bidirectional sync for authenticated editor:
  * 1. Fetch remote Gist
- * 2. If pushLocal is true or local differs from remote, merge local + remote and push back
+ * 2. If pushLocal is true or local differs from remote, merge local + remote (or force overwrite on import) and push back
  */
-export async function syncWithGist(localState, cfg, { pushLocal = false } = {}) {
+export async function syncWithGist(localState, cfg, { pushLocal = false, forceOverwrite = false } = {}) {
   const remote = await fetchGist(cfg.token, cfg.gistId);
   const localNorm = normalizeState(localState);
+
+  if (forceOverwrite) {
+    const res = await updateGist(cfg.token, cfg.gistId, localNorm);
+    const updatedCfg = saveSyncConfig({
+      ...cfg,
+      lastUpdatedAt: res.updatedAt,
+      lastSyncedAt: new Date().toISOString()
+    });
+    return { state: localNorm, cfg: updatedCfg, changed: false };
+  }
 
   const localDigest = JSON.stringify({ book: localNorm.book, trash: localNorm.trash });
   const remoteDigest = JSON.stringify({ book: remote.state.book, trash: remote.state.trash });
